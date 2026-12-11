@@ -21,8 +21,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+# contents: write нужен только шагу «Publish a release» (выпуск с APK, по которому приложение находит обновления). Для pull request
+# из чужих форков GitHub всё равно выдаёт токен только на чтение, а сам шаг на pull request не запускается.
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: build-${{ github.ref }}
@@ -32,6 +34,11 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # Секреты подписи (необязательны). Если их нет, переменные пустые и APK подписывается ключом отладки.
+    env:
+      KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+      KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+      KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -67,6 +74,20 @@ jobs:
         uses: gradle/actions/setup-gradle@v5
         with:
           gradle-version: 9.6.0
+
+      # Постоянный ключ подписи нужен, чтобы новый APK ставился поверх старого (см. docs/RELEASES.md). Без секрета KEYSTORE_BASE64 шаг
+      # ничего не делает, и сборка подписывается ключом отладки, который в каждом запуске новый.
+      - name: Restore signing key (optional)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/mclauncher.jks"
+            echo "KEYSTORE_FILE=$RUNNER_TEMP/mclauncher.jks" >> "$GITHUB_ENV"
+            echo "Постоянный ключ подписи восстановлен."
+          else
+            echo "Секрета KEYSTORE_BASE64 нет: APK будет подписан ключом отладки (обновление поверх прошлой сборки не получится)."
+          fi
 
       - name: Make gradlew executable (if present)
         working-directory: ${{ env.PROJECT_DIR }}
@@ -137,7 +158,25 @@ jobs:
         id: tests
         working-directory: ${{ env.PROJECT_DIR }}
         continue-on-error: true
-        run: gradle --no-daemon --console=plain --stacktrace --continue :app:testDebugUnitTest :engine:testDebugUnitTest
+        run: |
+          # Без pipefail tee скрыл бы код возврата Gradle, и красные тесты выглядели бы зелёными.
+          set -o pipefail
+          mkdir -p ci-logs
+          gradle --no-daemon --console=plain --stacktrace --continue :app:testDebugUnitTest :engine:testDebugUnitTest 2>&1 | tee ci-logs/unit-tests.log
+
+      # Короткая выжимка из лога тестов: ошибки компилятора (`e: …`), упавшие тесты и строки «What went wrong». Её достаточно
+      # прислать вместо всего лога, если тесты красные.
+      - name: Summarize unit test problems
+        if: always()
+        working-directory: ${{ env.PROJECT_DIR }}
+        continue-on-error: true
+        run: |
+          mkdir -p ci-logs
+          if [ -f ci-logs/unit-tests.log ]; then
+            grep -E '^e: |^w: .*(error)|FAILED$|What went wrong|Execution failed|error:|Unresolved|Compilation error' ci-logs/unit-tests.log | head -80 > ci-logs/unit-tests-problems.txt || true
+            echo "--- unit-tests-problems.txt ---"
+            cat ci-logs/unit-tests-problems.txt
+          fi
 
       # --- Сборка, которая запускает игру. Этапы идут по порядку, у каждого свой лог в ci-logs/. ---
 
@@ -200,6 +239,43 @@ jobs:
           path: ${{ env.PROJECT_DIR }}/dist/full/*.apk
           if-no-files-found: error
           retention-days: 30
+
+      # Выпуск на GitHub (Releases) — это то, что видит проверка обновлений в приложении: оно сравнивает свою версию с тегом самого
+      # нового выпуска. Номер сборки (GITHUB_RUN_NUMBER) уже вшит в versionName APK, поэтому тег `v<база>.<номер>` совпадает с версией
+      # APK. Публикуем только проверенную полную сборку и только из основной ветки (не из pull request и не из других веток).
+      - name: Publish a release (so the launcher can find updates)
+        if: >-
+          steps.verify.outcome == 'success' &&
+          github.event_name != 'pull_request' &&
+          github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        working-directory: ${{ env.PROJECT_DIR }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          set -eo pipefail
+          base="$(grep -oP 'val baseVersion = "\K[^"]+' app/build.gradle.kts)"
+          version="$base.${{ github.run_number }}"
+          tag="v$version"
+          apk="MCLauncher-$version.apk"
+          cp dist/full/MCLauncher-FULL-INSTALL-THIS.apk "$apk"
+          {
+            echo "Автоматическая сборка №${{ github.run_number }} (коммит ${GITHUB_SHA::7})."
+            echo
+            echo "${COMMIT_MESSAGE:-Изменения: см. историю коммитов.}"
+            if [ -z "${KEYSTORE_FILE:-}" ]; then
+              echo
+              echo "Сборка подписана ключом отладки: поверх прошлой версии она не встанет — сначала удалите приложение (данные пропадут). Как включить постоянный ключ: docs/RELEASES.md."
+            fi
+          } > release-notes.md
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" "$apk" --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$tag" "$apk" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "MCLauncher $version" --notes-file release-notes.md --prerelease
+          fi
+          echo "Выпуск $tag опубликован." | tee -a "$GITHUB_STEP_SUMMARY"
 
       # --- Если полная сборка не получилась: запасной APK с причиной сбоя внутри. ---
 
