@@ -50,7 +50,10 @@ jobs:
           else
             # Если архивов несколько, берём последний по версионной сортировке имён (4.7 новее 4.6).
             zip_file="$(find . -maxdepth 2 -name '*.zip' -not -path './_src/*' | sort -V | tail -n 1)"
-            if [ -z "$zip_file" ]; then echo "No settings.gradle.kts and no zip found"; exit 1; fi
+            if [ -z "$zip_file" ]; then
+              echo "::error title=В репозитории нет проекта::Нет ни settings.gradle.kts, ни zip-архива проекта в корне репозитория (в корне лежит только .github). Загрузите в корень репозитория архив mclauncher-iteration-4.7-stepNN.zip (Add file → Upload files) — сборка возьмёт архив с наибольшим номером."
+              exit 1
+            fi
             echo "Unpacking: $zip_file"
             mkdir -p _src
             unzip -q -o "$zip_file" -d _src
